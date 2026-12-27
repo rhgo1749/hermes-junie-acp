@@ -55,9 +55,9 @@ config_schema:
     description: "Seconds without ACP activity before a model step times out and recycles the child (minimum 1). Overridden by HERMES_JUNIE_ACP_PARKED_STEP_DEADLINE_SECONDS."
   call_deadline_seconds:
     type: float
-    default: 170.0
+    default: 300.0
     label: "Parked MCP call deadline (seconds)"
-    description: "Maximum seconds a loopback MCP tools/call stays parked waiting for Hermes (minimum 1). Overridden by HERMES_JUNIE_ACP_PARKED_CALL_DEADLINE_SECONDS."
+    description: "Maximum seconds a loopback MCP tools/call stays parked waiting for Hermes (minimum 1; measured up to 310s without disconnect on Junie CLI 26.12.2). Overridden by HERMES_JUNIE_ACP_PARKED_CALL_DEADLINE_SECONDS."
   collect_window_seconds:
     type: float
     default: 0.05

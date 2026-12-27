@@ -55,7 +55,7 @@ from .matcher import (
     trailing_tool_round,
     view_after,
 )
-from .parked_mcp import DEFAULT_DEADLINE_SECONDS, ParkedCall, ParkedMcpServer
+from .parked_mcp import ParkedCall, ParkedMcpServer
 from .permission import PermissionGate
 from .session import (
     AcpSession,
@@ -69,6 +69,7 @@ from .usage import build_completion_usage, parse_result_usage
 logger = logging.getLogger(__name__)
 
 _SETTLE_DRAIN_SECONDS = 0.05
+_DEFAULT_CALL_DEADLINE_SECONDS = 300.0  # Junie CLI 26.12.2 waited 310.0s live without disconnect
 _MAX_REPLAY_BYTES = 200_000
 _MAX_TOOL_RESULT_CHARS = 32_000
 
@@ -291,7 +292,7 @@ class Conversation:
         return _plugin_config.resolve_float(
             "call_deadline_seconds",
             "HERMES_JUNIE_ACP_PARKED_CALL_DEADLINE_SECONDS",
-            DEFAULT_DEADLINE_SECONDS,
+            _DEFAULT_CALL_DEADLINE_SECONDS,
             minimum=1.0,
             source_env=self._source_env,
         )

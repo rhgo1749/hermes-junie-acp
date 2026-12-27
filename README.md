@@ -37,10 +37,17 @@ Settings live under `plugins.entries.junie-acp-parked.settings` in `<hermes_home
 | `disk_resume` | `true` | `HERMES_JUNIE_ACP_PARKED_DISK_RESUME` |
 | `resume_ttl_seconds` | `604800.0` | `HERMES_JUNIE_ACP_PARKED_RESUME_TTL_SECONDS` |
 | `step_deadline_seconds` | `300.0` | `HERMES_JUNIE_ACP_PARKED_STEP_DEADLINE_SECONDS` |
-| `call_deadline_seconds` | `170.0` | `HERMES_JUNIE_ACP_PARKED_CALL_DEADLINE_SECONDS` |
+| `call_deadline_seconds` | `300.0` | `HERMES_JUNIE_ACP_PARKED_CALL_DEADLINE_SECONDS` |
 | `collect_window_seconds` | `0.05` | `HERMES_JUNIE_ACP_PARKED_COLLECT_WINDOW_SECONDS` |
 | `initialize_timeout_seconds` | `90.0` | `HERMES_JUNIE_ACP_PARKED_INITIALIZE_TIMEOUT_SECONDS` |
 | `discovery_ttl_seconds` | `600.0` | `HERMES_JUNIE_ACP_PARKED_DISCOVERY_TTL_SECONDS` |
+
+## Measured Behavior (Junie CLI 26.12.2)
+
+- **Parked MCP wait window**: Measured live against `gpt-6-luna` (`brave_mode: off`, `effort: low`, no `timeout` field on `mcpServers`): both **55.0s** and **310.0s** parked `tools/call` waits returned cleanly (`end_turn`, exact answer, zero disconnects or retries). Accordingly, `call_deadline_seconds` defaults to `300.0`.
+- **Clean model IDs**: Junie's ACP `configOptions` values carry verbose prefixes (`v1:12:jetbrains-ai:gpt-6-luna`). Exposed picker IDs are normalized to their trailing slug (`gpt-6-luna`, `claude-haiku-5-5`, `gemini-helium`, `mix.normal`, etc.; colliding slugs disambiguate to `<vendor>-<slug>`). Both clean and full wire IDs are accepted on requests and mapped back to Junie's wire ID.
+- **Synchronous teardown**: `Conversation.close()` closes the ACP child connection synchronously outside the conversation lock (and joins any prior async teardown threads) before removing temporary `cwd`, ensuring the subprocess is reaped before `close()` returns.
+- **Context occupancy & cost**: Verified live that `usage_update.used` tracks request context occupancy (e.g. `8287 → 8523` after a tool result), while `usage_update.cost` accumulates across internal LLM hops.
 
 ## Development
 
