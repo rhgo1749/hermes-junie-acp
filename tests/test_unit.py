@@ -265,5 +265,31 @@ class TestPluginEntry(unittest.TestCase):
         self.assertEqual(profile.build_api_kwargs_extras(reasoning_config={"enabled": False}), ({}, {"reasoning_effort": "none"}))
 
 
+class TestSubprocessEnv(unittest.TestCase):
+    def test_sets_junie_data_when_profile_home_overrides_host_home(self):
+        import tempfile
+        import types
+
+        acp_connection = importlib.import_module(f"{PKG_NAME}.acp_connection")
+        with tempfile.TemporaryDirectory() as td:
+            host_home = Path(td) / "host"
+            profile_home = Path(td) / "profile"
+            (host_home / ".local" / "share" / "junie").mkdir(parents=True)
+            profile_home.mkdir(parents=True)
+            fake_mod = types.ModuleType("hermes_constants")
+            fake_mod.apply_subprocess_home_env = lambda env: env.__setitem__("HOME", str(profile_home))
+            prev = sys.modules.get("hermes_constants")
+            sys.modules["hermes_constants"] = fake_mod
+            try:
+                env = acp_connection.build_subprocess_env({"HOME": str(host_home), "PATH": "/usr/bin"})
+            finally:
+                if prev is None:
+                    sys.modules.pop("hermes_constants", None)
+                else:
+                    sys.modules["hermes_constants"] = prev
+            self.assertEqual(env["HOME"], str(profile_home))
+            self.assertEqual(env["JUNIE_DATA"], str(host_home / ".local" / "share" / "junie"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -63,7 +63,7 @@ _SAFE_ENV_KEYS = frozenset({
     "TMPDIR", "TEMP", "TMP", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "HTTPS_PROXY", "HTTP_PROXY",
     "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "JAVA_HOME", "JAVA_OPTS",
-    "JUNIE_API_KEY", "JUNIE_CLI_PATH",
+    "JUNIE_API_KEY", "JUNIE_CLI_PATH", "JUNIE_DATA",
 })
 
 PermissionHandler = Callable[[dict[str, Any]], dict[str, Any] | None]
@@ -139,15 +139,25 @@ def build_subprocess_env(source_env: Mapping[str, str] | None = None) -> dict[st
         env = {k: str(v) for k, v in base.items() if k in _SAFE_ENV_KEYS and v is not None}
 
     ref = source_env if source_env is not None else os.environ
-    env["HOME"] = _resolve_home_dir(ref)
+    host_home = _resolve_home_dir(ref)
+    env["HOME"] = host_home
     if token := str(ref.get("JUNIE_API_KEY") or "").strip():
         env["JUNIE_API_KEY"] = token
+    if junie_data := str(ref.get("JUNIE_DATA") or "").strip():
+        env["JUNIE_DATA"] = junie_data
     # Ensure non-interactive clean output without update prompts.
     env.setdefault("NO_COLOR", "1")
     with contextlib.suppress(Exception):
         from hermes_constants import apply_subprocess_home_env
 
         apply_subprocess_home_env(env)
+    if not str(env.get("JUNIE_DATA") or "").strip():
+        child_home = str(env.get("HOME") or "").strip()
+        if child_home and host_home and child_home != host_home:
+            child_data = os.path.join(child_home, ".local", "share", "junie")
+            host_data = os.path.join(host_home, ".local", "share", "junie")
+            if not os.path.isdir(child_data) and os.path.isdir(host_data):
+                env["JUNIE_DATA"] = host_data
     return env
 
 
