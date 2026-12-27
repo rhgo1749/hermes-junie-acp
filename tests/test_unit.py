@@ -213,6 +213,7 @@ class TestUsage(unittest.TestCase):
         self.assertFalse(ns.estimated)
         self.assertFalse(obs["is_billing_usage"])
         self.assertEqual(obs["context"]["cost"]["amount"], 0.02)
+        self.assertEqual(ns.context_length, 1000000)
 
     def test_rejects_invalid_and_falls_back(self):
         self.assertIsNone(usage.parse_usage_update({"used": True, "size": 1000}))
@@ -223,6 +224,69 @@ class TestUsage(unittest.TestCase):
         self.assertEqual(ns.prompt_tokens_source, "local_estimate")
         self.assertGreater(ns.prompt_tokens, 0)
         self.assertIsNone(obs)
+
+
+class TestUsagePeakAndCarryForward(unittest.TestCase):
+    """Regression tests for issue #2: per-turn peak `used`, carry-forward."""
+
+    def _session(self):
+        return session.AcpSession(None, "sess-test", None)
+
+    def test_peak_used_survives_smaller_later_hop_and_cost_stays_latest(self):
+        sess = self._session()
+        sess.record_usage_update({"used": 9000, "size": 1000000, "cost": {"amount": 0.01, "currency": "USD"}})
+        sess.record_usage_update({"used": 1200, "size": 1000000, "cost": {"amount": 0.02, "currency": "USD"}})
+        snap = sess.last_usage_update()
+        self.assertEqual(snap["used"], 9000)  # peak, not the smaller later hop
+        self.assertEqual(snap["size"], 1000000)
+        self.assertEqual(snap["cost"]["amount"], 0.02)  # latest cumulative cost
+
+    def test_reset_clears_peak_but_keeps_carry_forward(self):
+        sess = self._session()
+        self.assertIsNone(sess.last_usage_update())  # fresh session: nothing yet
+        sess.record_usage_update({"used": 9000, "size": 1000000, "cost": {"amount": 0.01, "currency": "USD"}})
+        sess.reset_turn_usage()
+        # Carry-forward: no fresh frame yet, previous reading is retained.
+        self.assertEqual(sess.last_usage_update()["used"], 9000)
+        # A new frame in the new turn re-establishes the peak (reset worked).
+        sess.record_usage_update({"used": 3000, "size": 1000000, "cost": {"amount": 0.005, "currency": "USD"}})
+        self.assertEqual(sess.last_usage_update()["used"], 3000)
+
+    def test_auxiliary_hop_size_change_keeps_peak(self):
+        # Same logical turn, auxiliary hop reporting a different (smaller)
+        # window: the main model's peak must not be discarded.
+        sess = self._session()
+        sess.record_usage_update({"used": 9000, "size": 1000000, "cost": {"amount": 0.01, "currency": "USD"}})
+        sess.record_usage_update({"used": 1500, "size": 200000, "cost": {"amount": 0.03, "currency": "USD"}})
+        snap = sess.last_usage_update()
+        self.assertEqual(snap["used"], 9000)
+        self.assertEqual(snap["size"], 1000000)  # peak frame's window, not the auxiliary one
+        self.assertEqual(snap["cost"]["amount"], 0.03)  # latest cumulative cost
+
+    def test_larger_used_on_other_window_updates_peak_and_size_together(self):
+        sess = self._session()
+        sess.record_usage_update({"used": 9000, "size": 1000000, "cost": {"amount": 0.01, "currency": "USD"}})
+        sess.record_usage_update({"used": 9500, "size": 200000, "cost": {"amount": 0.02, "currency": "USD"}})
+        snap = sess.last_usage_update()
+        self.assertEqual(snap["used"], 9500)
+        self.assertEqual(snap["size"], 200000)  # new peak frame's window
+        self.assertEqual(snap["cost"]["amount"], 0.02)
+
+    def test_carry_forward_avoids_delta_only_estimate(self):
+        sess = self._session()
+        sess.record_usage_update({"used": 4321, "size": 1000000, "cost": {"amount": 0.01, "currency": "USD"}})
+        sess.reset_turn_usage()
+        ns, obs = usage.build_completion_usage(
+            prompt_text="tiny delta",
+            completion_text="done",
+            last_usage_update=sess.last_usage_update(),
+            result_usage={"outputTokens": 7},
+        )
+        self.assertEqual(ns.prompt_tokens, 4321)
+        self.assertEqual(ns.prompt_tokens_source, "usage_update_used")
+        self.assertFalse(ns.estimated)
+        self.assertEqual(ns.context_length, 1000000)
+        self.assertFalse(obs["is_billing_usage"])
 
 
 class TestResumeStore(unittest.TestCase):

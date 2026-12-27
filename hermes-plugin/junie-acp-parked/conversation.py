@@ -732,7 +732,10 @@ class Conversation:
                 handed = list(self.handed)
                 self.handed = []
                 if self.session is not None:
-                    self.session.reset_turn_usage()
+                    # No reset_turn_usage() here: tool batches inside one
+                    # logical turn must keep the occupancy high-water mark.
+                    # Only the peak (not the carry-forward frame) is cleared
+                    # at new logical-turn boundaries (continue / switch).
                     self.session.mark_activity()
                 for idx, call in enumerate(handed):
                     note = steer_note if idx == len(handed) - 1 else ""

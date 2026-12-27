@@ -9,8 +9,14 @@ Measured on Junie CLI 26.12.2:
 Because ``result.usage`` sums across internal tool hops while ``usage_update.used``
 measures current context occupancy, we prefer the validated ``usage_update.used``
 as ``prompt_tokens`` (with explicit ``prompt_tokens_source`` provenance), falling
-back to a CJK-aware text estimate when absent. Raw server-reported consumption
-and cost are attached on ``junie_usage`` for honest observability.
+back to a CJK-aware text estimate when absent. The session layer supplies a
+merged turn snapshot (per-turn peak (``used``, ``size``) from the frame that
+set the peak + latest ``cost``) so ``prompt_tokens`` does not regress across
+internal hops or tool batches; when no fresh frame arrives, the last valid
+frame is carried forward. ``size`` is also exposed as ``context_length`` on
+the usage object for observability (Hermes Core resolves the footer
+denominator from the context compressor, not from per-completion usage). Raw server-reported consumption and cost are
+attached on ``junie_usage`` for honest observability.
 """
 
 from __future__ import annotations
@@ -119,6 +125,15 @@ def build_completion_usage(
             usage_kwargs["prompt_tokens_details"] = SimpleNamespace(
                 cached_tokens=min(prompt_tokens, cached),
             )
+
+    # Expose the server-reported window as context_length for observability.
+    # Hermes Core does not read per-completion usage for the footer
+    # denominator (it uses the context compressor's resolved window), so
+    # this is informational only and never substitutes for a Core-side pin.
+    if last_usage_update is not None:
+        size = last_usage_update.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            usage_kwargs["context_length"] = size
 
     obs: dict[str, Any] | None = None
     if last_usage_update is not None or result_usage is not None:

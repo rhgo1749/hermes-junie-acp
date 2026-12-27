@@ -223,6 +223,8 @@ def main() -> None:
         active_text = text.rsplit("[USER]", 1)[-1] if "[USER]" in text else text
         if "CALL_TOOL:" in active_text and sess.get("mcp"):
             url, hdrs, sname, _tools = sess["mcp"]
+            # First internal hop reports the full occupancy before tool work.
+            emit_update(sid, {"sessionUpdate": "usage_update", "used": 4321, "size": 1000000, "cost": {"amount": 0.01, "currency": "USD"}})
             # Parse one or more CALL_TOOL:<name>:<json> directives
             lines = [ln.strip() for ln in active_text.splitlines() if "CALL_TOOL:" in ln]
             results: list[str] = []
@@ -258,14 +260,17 @@ def main() -> None:
                 t.start()
             for t in threads:
                 t.join()
-            emit_update(sid, {"sessionUpdate": "usage_update", "used": 4321, "size": 1000000, "cost": {"amount": 0.01, "currency": "USD"}})
+            # Later internal hop sees a smaller context but higher cumulative cost:
+            # the reported occupancy must keep the turn peak (4321), cost must stay latest.
+            emit_update(sid, {"sessionUpdate": "usage_update", "used": 1200, "size": 1000000, "cost": {"amount": 0.02, "currency": "USD"}})
             emit_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "TOOL_DONE:" + "|".join(sorted(results))}})
             send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 400, "outputTokens": 55, "cachedReadTokens": 1200, "totalTokens": 1655}}})
             return
 
         # Default echo including pid, model, effort, brave_mode, history len, images, allowed count
         emit_update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking..."}})
-        emit_update(sid, {"sessionUpdate": "usage_update", "used": 2500 + len(sess["history"]) * 100, "size": 1000000, "cost": {"amount": 0.005, "currency": "USD"}})
+        if "NO_USAGE" not in active_text:
+            emit_update(sid, {"sessionUpdate": "usage_update", "used": 2500 + len(sess["history"]) * 100, "size": 1000000, "cost": {"amount": 0.005, "currency": "USD"}})
         reply = json.dumps({
             "pid": os.getpid(),
             "sid": sid,

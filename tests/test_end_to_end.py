@@ -130,9 +130,20 @@ class TestEndToEnd(unittest.TestCase):
             r2 = conv.run(msgs2, TOOLS_B, "v1:12:jetbrains-ai:gpt-6.1-terra", effort="low")
             self.assertEqual(r2["finish_reason"], "stop")
             self.assertEqual(r2["text"], "TOOL_DONE:ECHO:one|SUM:5")
+            # Issue #2 regression: the fake's later hop reports used=1200 (down
+            # from the turn peak 4321) with higher cumulative cost 0.02. The
+            # reported prompt_tokens must keep the peak, cost must stay latest.
+            self.assertEqual(r1["usage"].prompt_tokens, 4321)
+            self.assertEqual(r1["usage"].prompt_tokens_source, "usage_update_used")
+            self.assertEqual(r1["usage"].context_length, 1000000)
             self.assertEqual(r2["usage"].prompt_tokens, 4321)
             self.assertEqual(r2["usage"].prompt_tokens_source, "usage_update_used")
             self.assertEqual(r2["usage"].completion_tokens, 55)
+            self.assertEqual(r2["usage"].context_length, 1000000)
+            self.assertEqual(r2["usage_observation"]["context"]["used"], 4321)
+            self.assertEqual(r2["usage_observation"]["context"]["cost"]["amount"], 0.02)
+            self.assertEqual(r2["usage_observation"]["context"]["size"], 1000000)
+            self.assertFalse(r2["usage_observation"]["is_billing_usage"])
 
             # 3. Continue on same session & process (no replay)
             msgs3 = msgs2 + [
@@ -168,6 +179,32 @@ class TestEndToEnd(unittest.TestCase):
             self.assertNotEqual(info5["pid"], info4["pid"])
             self.assertNotEqual(info5["sid"], info4["sid"])
             self.assertEqual(info5["allowed_count"], 1)
+        finally:
+            conv.close()
+
+    def test_no_usage_update_carry_forward_across_continue(self):
+        # Issue #2 regression: a `continue` turn whose prompt produces no
+        # usage_update must carry forward the last valid occupancy instead of
+        # falling back to a delta-only local estimate.
+        conv = self._make_conv(key="conv-carry-forward")
+        try:
+            r1 = conv.run([{"role": "user", "content": "first turn"}], TOOLS_A,
+                          "v1:12:jetbrains-ai:gpt-6.1-terra", effort="low")
+            self.assertEqual(r1["usage"].prompt_tokens, 2600)  # fake: 2500 + 100 * 1
+            self.assertEqual(r1["usage"].prompt_tokens_source, "usage_update_used")
+
+            msgs2 = [
+                {"role": "user", "content": "first turn"},
+                {"role": "assistant", "content": r1["text"]},
+                {"role": "user", "content": "NO_USAGE second turn"},
+            ]
+            r2 = conv.run(msgs2, TOOLS_A, "v1:12:jetbrains-ai:gpt-6.1-terra", effort="low")
+            self.assertEqual(r2["finish_reason"], "stop")
+            self.assertEqual(r2["usage"].prompt_tokens, 2600)  # carried forward, not ~5 tokens
+            self.assertEqual(r2["usage"].prompt_tokens_source, "usage_update_used")
+            self.assertFalse(r2["usage"].estimated)
+            self.assertEqual(r2["usage"].context_length, 1000000)
+            self.assertFalse(r2["usage_observation"]["is_billing_usage"])
         finally:
             conv.close()
 

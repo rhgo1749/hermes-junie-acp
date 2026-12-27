@@ -222,7 +222,19 @@ class AcpSession:
         self.last_activity = time.monotonic()
         self._usage_lock = threading.Lock()
         self._usage_history: collections.deque[dict[str, Any]] = collections.deque(maxlen=64)
+        # Session-level last valid frame: the carry-forward source for sub-turns
+        # that receive no fresh ``usage_update``. Never cleared by
+        # ``reset_turn_usage`` (see below).
         self._last_usage_update: dict[str, Any] | None = None
+        # Per-logical-turn high-water mark of validated ``used``. Later internal
+        # hops can report a smaller ``used``; the reported occupancy must not
+        # regress within a turn. Cleared only at logical-turn boundaries via
+        # ``reset_turn_usage`` -- never on a ``size`` change, since auxiliary
+        # hops in the same turn may legitimately report a different window.
+        # ``_turn_peak_size`` is the ``size`` of the frame that set the peak,
+        # so the reported (used, size) pair always comes from one frame.
+        self._turn_peak_used: int | None = None
+        self._turn_peak_size: int | None = None
 
     def mark_activity(self) -> None:
         self.last_activity = time.monotonic()
@@ -236,14 +248,45 @@ class AcpSession:
         with self._usage_lock:
             self._last_usage_update = parsed
             self._usage_history.append(parsed)
+            # The peak is only ever cleared by reset_turn_usage() at
+            # logical-turn boundaries. A different ``size`` here means a
+            # different (e.g. auxiliary) model hop, not a new turn, so it
+            # must not discard the main model's peak.
+            if self._turn_peak_used is None or parsed["used"] > self._turn_peak_used:
+                self._turn_peak_used = parsed["used"]
+                self._turn_peak_size = parsed["size"]
 
     def last_usage_update(self) -> dict[str, Any] | None:
+        """Merged turn snapshot: peak (``used``, ``size``) + latest ``cost``.
+
+        ``used``/``size`` come from the frame that set the per-logical-turn
+        high-water mark, so a later internal hop with a smaller context or a
+        different window cannot regress the reported occupancy; ``cost``
+        (which accumulates across hops) always comes from the most recent
+        validated frame. Returns the session-level last valid frame
+        unchanged when no new frame arrived in the current turn
+        (carry-forward), or ``None`` before any valid frame.
+        """
         with self._usage_lock:
-            return dict(self._last_usage_update) if self._last_usage_update is not None else None
+            if self._last_usage_update is None:
+                return None
+            snap = dict(self._last_usage_update)
+            if self._turn_peak_used is not None:
+                snap["used"] = self._turn_peak_used
+                if self._turn_peak_size is not None:
+                    snap["size"] = self._turn_peak_size
+            return snap
 
     def reset_turn_usage(self) -> None:
+        """Begin a new logical turn: clear only the turn high-water mark.
+
+        The session-level last valid frame is retained so sub-turns without
+        a fresh ``usage_update`` carry forward the last known occupancy
+        instead of falling back to a delta-only local estimate.
+        """
         with self._usage_lock:
-            self._last_usage_update = None
+            self._turn_peak_used = None
+            self._turn_peak_size = None
 
     def prompt(self, blocks: str | list[dict[str, Any]], timeout: float | None = None) -> PromptResult:
         if isinstance(blocks, str):
