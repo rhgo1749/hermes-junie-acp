@@ -134,6 +134,10 @@ def _mcp_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeou
 
 
 def main() -> None:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     allowed = _parse_allowed_tools(sys.argv[1:])
     write_lock = threading.Lock()
     perm_waiters: dict[int, threading.Event] = {}

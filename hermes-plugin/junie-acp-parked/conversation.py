@@ -1108,6 +1108,11 @@ class Conversation:
                 ev_gen, kind, payload = self.events.get(timeout=wait_s)
             except queue.Empty:
                 continue
+            if token.is_set():
+                raise CancelledByUser("request cancelled")
+            with self.lock:
+                if self.gen != gen:
+                    raise CancelledByUser("request superseded")
             if ev_gen != gen:
                 continue
             last_activity = time.monotonic()
@@ -1129,9 +1134,11 @@ class Conversation:
                 # Brief settle drain for any trailing agent_message_chunk.
                 time.sleep(_SETTLE_DRAIN_SECONDS)
                 self._drain_updates(session, text_chunks, thought_chunks)
+                if token.is_set():
+                    raise CancelledByUser("request cancelled")
                 if batch:
                     return self._finish_tool_batch(messages, gen, batch, text_chunks, thought_chunks, session)
-                return self._finish_prompt(messages, payload, text_chunks, thought_chunks, session)
+                return self._finish_prompt(messages, gen, payload, text_chunks, thought_chunks, session)
             elif kind == "error":
                 with self.lock:
                     if self.gen == gen:
@@ -1179,6 +1186,7 @@ class Conversation:
     def _finish_prompt(
         self,
         messages: list[dict[str, Any]],
+        gen: int,
         prompt_result: PromptResult,
         text_chunks: list[str],
         thought_chunks: list[str],
@@ -1196,6 +1204,8 @@ class Conversation:
         )
         saw_foreign = False
         with self.lock:
+            if self.gen != gen:
+                raise CancelledByUser("request superseded")
             self.handed = []
             self.guard.clear()
             saw_foreign = bool(self.gate and self.gate.saw_foreign_tool)

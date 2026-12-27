@@ -507,6 +507,43 @@ class TestReplayCompaction(unittest.TestCase):
         tiny = self.conv._trim_utf8_middle(sample, 10)
         self.assertLessEqual(len(tiny.encode("utf-8")), 10)
 
+    def test_cancel_racing_with_done_event_raises_cancelled(self):
+        import threading
+
+        conv = self.conv.Conversation("conv-race", sys.executable, [])
+        token = threading.Event()
+        gen = conv.gen
+        # Simulate cancel firing right after _await enters events.get(), just
+        # before the child's stopReason="cancelled" done event wakes it up.
+        conv.events.put(
+            (gen, "done", self.conv.PromptResult(stop_reason="cancelled", finish_reason="cancelled", result={"stopReason": "cancelled"}))
+        )
+        real_get = conv.events.get
+
+        def racing_get(*args, **kwargs):
+            item = real_get(*args, **kwargs)
+            conv.owner_token = token
+            conv.cancel(token)
+            return item
+
+        conv.events.get = racing_get
+        with self.assertRaises(self.conv.CancelledByUser):
+            conv._await([{"role": "user", "content": "hi"}], gen, token, decision_kind="replay")
+
+    def test_finish_prompt_rejects_stale_generation(self):
+        conv = self.conv.Conversation("conv-stale-gen", sys.executable, [])
+        stale_gen = conv.gen
+        conv.gen += 1
+        with self.assertRaises(self.conv.CancelledByUser):
+            conv._finish_prompt(
+                [{"role": "user", "content": "hi"}],
+                stale_gen,
+                self.conv.PromptResult(stop_reason="cancelled", finish_reason="cancelled", result={"stopReason": "cancelled"}),
+                [],
+                [],
+                None,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
