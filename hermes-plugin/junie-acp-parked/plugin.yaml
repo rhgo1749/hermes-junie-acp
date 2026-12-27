@@ -1,0 +1,75 @@
+name: junie-acp-parked
+kind: model-provider
+version: 0.1.0
+description: JetBrains Junie CLI over ACP with Parked-MCP tool ownership, session reuse, disk resume, effort control, and fail-closed permission gating
+author: rhgo1749
+homepage: https://github.com/rhgo1749/hermes-junie-acp
+requires_hermes: ">=0.21.6"
+provides_tools: []
+provides_hooks: []
+provides_middleware: []
+requires_env: []
+python_dependencies: []
+config_schema:
+  command:
+    type: str
+    default: "junie"
+    label: "Junie CLI command"
+    description: "Executable name or path for the JetBrains Junie CLI. Overridden by HERMES_JUNIE_ACP_PARKED_COMMAND or JUNIE_CLI_PATH."
+  thinking_level:
+    type: str
+    default: "auto"
+    choices: ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    label: "Effort level"
+    description: "Reasoning effort passed to Junie's effort configOption (auto uses each request's reasoning_effort or the model default). Overridden by HERMES_JUNIE_ACP_PARKED_EFFORT."
+  brave_mode:
+    type: str
+    default: "off"
+    choices: ["off", "brave-auto", "on"]
+    label: "Junie Brave Mode"
+    description: "Set on each ACP session as defense-in-depth alongside --allowed-tools. Keep 'off' (Safe) so native tool attempts always require permission. Overridden by HERMES_JUNIE_ACP_PARKED_BRAVE_MODE."
+  max_idle_warm:
+    type: int
+    default: 4
+    label: "Idle warm child limit"
+    description: "Maximum idle conversations retaining a warm Junie child process (0 disables idle retention). Overridden by HERMES_JUNIE_ACP_PARKED_MAX_IDLE_WARM."
+  idle_ttl_seconds:
+    type: float
+    default: 1800.0
+    label: "Idle TTL (seconds)"
+    description: "Seconds an idle warm Junie child is kept before reaping (minimum 0). Overridden by HERMES_JUNIE_ACP_PARKED_IDLE_TTL_SECONDS."
+  disk_resume:
+    type: bool
+    default: true
+    label: "Disk-backed session resume"
+    description: "Persist idle resume checkpoints (0600 JSON, hashed keys/fingerprints plus raw sessionId, zero prompt/reply text) under <hermes_home>/cache/junie-acp-parked-sessions.json. Overridden by HERMES_JUNIE_ACP_PARKED_DISK_RESUME."
+  resume_ttl_seconds:
+    type: float
+    default: 604800.0
+    label: "Disk-resume TTL (seconds)"
+    description: "Retention TTL in seconds for persisted disk-resume checkpoints (default 7 days; 0 disables disk resume). Overridden by HERMES_JUNIE_ACP_PARKED_RESUME_TTL_SECONDS."
+  step_deadline_seconds:
+    type: float
+    default: 300.0
+    label: "Step deadline (seconds)"
+    description: "Seconds without ACP activity before a model step times out and recycles the child (minimum 1). Overridden by HERMES_JUNIE_ACP_PARKED_STEP_DEADLINE_SECONDS."
+  call_deadline_seconds:
+    type: float
+    default: 170.0
+    label: "Parked MCP call deadline (seconds)"
+    description: "Maximum seconds a loopback MCP tools/call stays parked waiting for Hermes (minimum 1). Overridden by HERMES_JUNIE_ACP_PARKED_CALL_DEADLINE_SECONDS."
+  collect_window_seconds:
+    type: float
+    default: 0.05
+    label: "Tool-call collect window (seconds)"
+    description: "Seconds to gather near-simultaneous MCP tools/call requests into one tool_calls turn (0.0 to 5.0). Overridden by HERMES_JUNIE_ACP_PARKED_COLLECT_WINDOW_SECONDS."
+  initialize_timeout_seconds:
+    type: float
+    default: 90.0
+    label: "Initialize timeout (seconds)"
+    description: "Seconds allowed for Junie ACP initialize handshake (minimum 1). Overridden by HERMES_JUNIE_ACP_PARKED_INITIALIZE_TIMEOUT_SECONDS."
+  discovery_ttl_seconds:
+    type: float
+    default: 600.0
+    label: "Model cache TTL (seconds)"
+    description: "Seconds live model discovery results stay cached in memory (0 to 86400). Overridden by HERMES_JUNIE_ACP_PARKED_DISCOVERY_TTL_SECONDS."
