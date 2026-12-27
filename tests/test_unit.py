@@ -157,13 +157,47 @@ class TestSessionModelsAndEffort(unittest.TestCase):
         rows = session.extract_model_rows(cfg)
         self.assertEqual(rows, [
             {"id": "mix.normal", "label": "Normal (GPT-6.1 Terra)"},
-            {"id": "v1:12:jetbrains-ai:gemini-4-argon", "label": "Gemini 4 Argon"},
+            {"id": "gemini-4-argon", "label": "Gemini 4 Argon"},
         ])
+        self.assertEqual(
+            session.resolve_wire_model_id(cfg, "gemini-4-argon"),
+            "v1:12:jetbrains-ai:gemini-4-argon",
+        )
+        self.assertEqual(
+            session.resolve_wire_model_id(cfg, "v1:12:jetbrains-ai:gemini-4-argon"),
+            "v1:12:jetbrains-ai:gemini-4-argon",
+        )
+        self.assertEqual(
+            session.extract_model_efforts(cfg, "gemini-4-argon"),
+            ("low", "medium", "high"),
+        )
         efforts = session.extract_model_efforts(cfg, "v1:12:jetbrains-ai:gemini-4-argon")
         self.assertEqual(efforts, ("low", "medium", "high"))
         self.assertEqual(session.nearest_effort("max", efforts), "high")
         self.assertEqual(session.nearest_effort("none", efforts), "low")
         self.assertEqual(session.nearest_effort("medium", efforts), "medium")
+
+    def test_disambiguates_colliding_vendor_prefixes(self):
+        cfg = [
+            {
+                "id": "model",
+                "options": [
+                    {"value": "v1:12:jetbrains-ai:gpt-6-luna", "name": "GPT-6 Luna"},
+                    {"value": "v1:12:openai:gpt-6-luna", "name": "GPT-6 Luna"},
+                    {"value": "v1:12:jetbrains-ai:claude-haiku-5-5", "name": "Claude Haiku 5.5"},
+                ],
+            }
+        ]
+        rows = session.extract_model_rows(cfg)
+        self.assertEqual([r["id"] for r in rows], [
+            "jetbrains-ai-gpt-6-luna",
+            "openai-gpt-6-luna",
+            "claude-haiku-5-5",
+        ])
+        self.assertEqual(
+            session.resolve_wire_model_id(cfg, "openai-gpt-6-luna"),
+            "v1:12:openai:gpt-6-luna",
+        )
 
 
 class TestUsage(unittest.TestCase):

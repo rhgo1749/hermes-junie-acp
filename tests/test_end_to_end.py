@@ -145,12 +145,12 @@ class TestEndToEnd(unittest.TestCase):
             self.assertEqual(info3["brave"], "off")
             self.assertEqual(info3["allowed_count"], 2)
 
-            # 4. In-place model + effort switch (clamps xhigh -> high on argon!)
+            # 4. In-place model + effort switch using clean ID (clamps xhigh -> high on argon!)
             msgs4 = msgs3 + [
                 {"role": "assistant", "content": r3["text"]},
                 {"role": "user", "content": "switch turn"},
             ]
-            r4 = conv.run(msgs4, TOOLS_B, "v1:12:jetbrains-ai:gemini-4-argon", effort="xhigh")
+            r4 = conv.run(msgs4, TOOLS_B, "gemini-4-argon", effort="xhigh")
             info4 = json.loads(r4["text"])
             self.assertEqual(info4["pid"], info3["pid"])
             self.assertEqual(info4["sid"], info3["sid"])

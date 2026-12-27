@@ -68,12 +68,63 @@ def _flatten_model_entries(config_options: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _normalize_model_entries(config_options: Any) -> list[tuple[str, str, dict[str, Any]]]:
+    """Return ``[(clean_id, wire_id, entry), ...]`` stripping Junie's ``vN:M:vendor:`` prefix."""
+    raw_items: list[tuple[str, dict[str, Any]]] = []
+    for entry in _flatten_model_entries(config_options):
+        raw_id = entry.get("value") or entry.get("valueId") or entry.get("optionId")
+        wire_id = str(raw_id).strip()
+        if wire_id:
+            raw_items.append((wire_id, entry))
+
+    def _short_slug(wire_id: str) -> str:
+        return wire_id.rsplit(":", 1)[-1].strip() if ":" in wire_id else wire_id
+
+    def _vendor_slug(wire_id: str) -> str:
+        parts = [p.strip() for p in wire_id.split(":") if p.strip()]
+        if len(parts) >= 2:
+            return f"{parts[-2]}-{parts[-1]}"
+        return wire_id.replace(":", "-")
+
+    slug_counts: dict[str, int] = {}
+    for wire_id, _ in raw_items:
+        slug = _short_slug(wire_id)
+        slug_counts[slug] = slug_counts.get(slug, 0) + 1
+
+    prelim = [
+        (_vendor_slug(wire_id) if slug_counts[_short_slug(wire_id)] > 1 else _short_slug(wire_id), wire_id, entry)
+        for wire_id, entry in raw_items
+    ]
+    clean_counts: dict[str, int] = {}
+    for clean_id, _, _ in prelim:
+        clean_counts[clean_id] = clean_counts.get(clean_id, 0) + 1
+
+    return [
+        (wire_id.replace(":", "-") if clean_counts[clean_id] > 1 else clean_id, wire_id, entry)
+        for clean_id, wire_id, entry in prelim
+    ]
+
+
+def resolve_wire_model_id(config_options: Any, requested: str) -> str | None:
+    """Resolve a clean display ID (e.g. ``gpt-6-luna``) or full wire ID to Junie's wire ID."""
+    req = str(requested or "").strip()
+    if not req:
+        return None
+    norm = _normalize_model_entries(config_options)
+    for clean_id, wire_id, _ in norm:
+        if req in (wire_id, clean_id):
+            return wire_id
+    req_low = req.lower()
+    for clean_id, wire_id, _ in norm:
+        if req_low in (wire_id.lower(), clean_id.lower()):
+            return wire_id
+    return None
+
+
 def extract_model_rows(config_options: Any) -> list[dict[str, Any]]:
     """Return Hermes picker rows ``[{"id": ..., "label": ...}]`` from ``configOptions``."""
     rows: list[dict[str, Any]] = []
-    for entry in _flatten_model_entries(config_options):
-        raw_id = entry.get("value") or entry.get("valueId") or entry.get("optionId")
-        model_id = str(raw_id).strip()
+    for clean_id, _wire_id, entry in _normalize_model_entries(config_options):
         raw_name = str(entry.get("name") or "").strip()
         meta_air = (
             ((entry.get("_meta") or {}).get("jetbrains") or {}).get("air")
@@ -86,8 +137,8 @@ def extract_model_rows(config_options: Any) -> list[dict[str, Any]]:
         label = raw_name
         if display and raw_name and display not in raw_name:
             label = f"{raw_name} ({display})"
-        row: dict[str, Any] = {"id": model_id}
-        if label and label != model_id:
+        row: dict[str, Any] = {"id": clean_id}
+        if label and label != clean_id:
             row["label"] = label
         rows.append(row)
     return rows
@@ -95,9 +146,10 @@ def extract_model_rows(config_options: Any) -> list[dict[str, Any]]:
 
 def extract_model_efforts(config_options: Any, model_id: str) -> tuple[str, ...]:
     """Return allowed effort values advertised for ``model_id`` if present."""
+    target = resolve_wire_model_id(config_options, model_id) or str(model_id or "").strip()
     for entry in _flatten_model_entries(config_options):
         raw_id = str(entry.get("value") or entry.get("valueId") or entry.get("optionId") or "").strip()
-        if raw_id != model_id:
+        if raw_id != target:
             continue
         meta = entry.get("_meta")
         air = (meta.get("jetbrains") or {}).get("air") if isinstance(meta, dict) else None
@@ -231,19 +283,20 @@ def _apply_config_options(
     options = list(session.surface)
     req_model = str(model or "").strip()
     if req_model and req_model.lower() not in MODEL_PASSTHROUGH_SENTINELS:
-        available = {row["id"] for row in extract_model_rows(options)}
-        if available and req_model not in available:
+        wire_model = resolve_wire_model_id(options, req_model)
+        if options and wire_model is None:
             logger.warning("junie-acp-parked: model %r not advertised by session; keeping server default", req_model)
         else:
+            chosen = wire_model or req_model
             res = conn.request(
                 "session/set_config_option",
-                {"sessionId": session.session_id, "configId": "model", "value": req_model},
+                {"sessionId": session.session_id, "configId": "model", "value": chosen},
                 timeout=timeout,
             )
             if isinstance(res, dict) and isinstance(res.get("configOptions"), list):
                 options = res["configOptions"]
                 session.surface = options
-            session.effective_model = req_model
+            session.effective_model = chosen
     if not session.effective_model:
         session.effective_model = _current_option_value(options, "model")
 
