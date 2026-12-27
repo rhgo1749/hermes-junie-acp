@@ -14,8 +14,8 @@ from typing import Any
 from . import plugin_config as _plugin_config
 from . import resume_store as _resume_store
 from ._hermes_seam import (
-    _DualModeCompletionCreate,
     _conversation_affinity,
+    _DualModeCompletionCreate,
     completion_to_stream_chunks,
 )
 from .acp_connection import build_subprocess_env

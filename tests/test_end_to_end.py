@@ -240,5 +240,15 @@ class TestEndToEnd(unittest.TestCase):
             conv.close()
 
 
+    def test_close_terminates_child_synchronously(self):
+        conv = self._make_conv(key="conv-close")
+        r = conv.run([{"role": "user", "content": "hello"}], TOOLS_A, "v1:12:jetbrains-ai:gpt-6.1-terra")
+        self.assertEqual(r["finish_reason"], "stop")
+        proc = conv.conn._proc if conv.conn is not None else None
+        self.assertIsNotNone(proc)
+        conv.close()
+        self.assertIsNotNone(proc.poll())
+
+
 if __name__ == "__main__":
     unittest.main()

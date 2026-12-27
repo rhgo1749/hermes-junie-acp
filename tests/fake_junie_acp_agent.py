@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Subprocess fake Junie ACP agent mimicking Junie CLI 26.12.2 wire contracts."""
 
 from __future__ import annotations
@@ -223,7 +222,7 @@ def main() -> None:
         # Only inspect the latest user turn when a transcript is replayed.
         active_text = text.rsplit("[USER]", 1)[-1] if "[USER]" in text else text
         if "CALL_TOOL:" in active_text and sess.get("mcp"):
-            url, hdrs, sname, tools = sess["mcp"]
+            url, hdrs, sname, _tools = sess["mcp"]
             # Parse one or more CALL_TOOL:<name>:<json> directives
             lines = [ln.strip() for ln in active_text.splitlines() if "CALL_TOOL:" in ln]
             results: list[str] = []

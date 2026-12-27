@@ -44,7 +44,7 @@ def estimate_tokens(text: str | None) -> int:
         return 0
     cjk = sum(1 for ch in text if "\u3000" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7af")
     other = len(text) - cjk
-    return max(1, int(math.ceil(cjk * 1.1 + other / 4.0)))
+    return max(1, math.ceil(cjk * 1.1 + other / 4.0))
 
 
 def parse_usage_update(update: Any) -> dict[str, Any] | None:

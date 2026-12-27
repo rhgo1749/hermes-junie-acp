@@ -257,6 +257,7 @@ class Conversation:
         self.session: AcpSession | None = None
         self.gate: PermissionGate | None = None
         self.prompt_thread: threading.Thread | None = None
+        self._close_threads: list[threading.Thread] = []
         self.owner_token: threading.Event | None = None
 
         self.tools_digest = ""
@@ -513,15 +514,22 @@ class Conversation:
     def close(self) -> None:
         with self.lock:
             self.closed = True
-            self._retire_locked("closed", recycle_conn=True)
+            conn = self._retire_locked("closed", recycle_conn=True, defer_close=True)
+            pending_close = list(self._close_threads)
+            self._close_threads.clear()
             cwd = self.cwd if self._owns_cwd else None
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+        for t in pending_close:
+            t.join(timeout=15.0)
         if cwd:
             with contextlib.suppress(OSError):
                 shutil.rmtree(cwd, ignore_errors=True)
 
     # -- internal helpers ------------------------------------------------------
 
-    def _retire_locked(self, reason: str, *, recycle_conn: bool) -> None:
+    def _retire_locked(self, reason: str, *, recycle_conn: bool, defer_close: bool = False) -> AcpConnection | None:
         self.gen += 1
         self.retire_reason = reason
         server, session, conn = self.server, self.session, self.conn
@@ -546,7 +554,13 @@ class Conversation:
             with contextlib.suppress(Exception):
                 session.close()
         if recycle_conn and conn is not None:
-            threading.Thread(target=conn.close, name="junie-acp-close", daemon=True).start()
+            if defer_close:
+                return conn
+            self._close_threads = [t for t in self._close_threads if t.is_alive()]
+            t = threading.Thread(target=conn.close, name="junie-acp-close", daemon=True)
+            self._close_threads.append(t)
+            t.start()
+        return None
 
     def _ensure_conn(self, specs: list[dict[str, Any]], t_digest: str, s_name: str, token: threading.Event) -> AcpConnection:
         with self._spawn_lock:
@@ -1043,7 +1057,7 @@ class Registry:
                     idle.append((conv.last_used, k, conv))
             if len(idle) > max_idle:
                 idle.sort(key=lambda item: item[0])
-                for _, k, conv in idle[: len(idle) - max_idle]:
+                for _, k, _conv in idle[: len(idle) - max_idle]:
                     evict.append(self._conversations.pop(k))
         for conv in evict:
             conv.close()
@@ -1057,5 +1071,5 @@ class Registry:
 
 
 def scope_digest(command: str, args: Sequence[str], home: str = "") -> str:
-    blob = f"{home}\0{command}\0{json.dumps(list(args))}".encode("utf-8")
+    blob = f"{home}\0{command}\0{json.dumps(list(args))}".encode()
     return hashlib.sha256(blob).hexdigest()[:24]

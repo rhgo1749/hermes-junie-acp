@@ -125,9 +125,8 @@ def load_checkpoint(
 ) -> dict[str, Any] | None:
     if path is None or not conv_key or ttl_seconds <= 0:
         return None
-    with _LOCK:
-        with _file_lock(path):
-            data = _read(path)
+    with _LOCK, _file_lock(path):
+        data = _read(path)
     entry = data["entries"].get(_entry_key(expected_scope, conv_key))
     if not isinstance(entry, dict):
         return None
@@ -172,28 +171,26 @@ def save_checkpoint(
         "prefix_drifted": bool(prefix_drifted),
         "saved_at": now,
     }
-    with _LOCK:
-        with _file_lock(path):
-            data = _read(path)
-            entries = data["entries"]
-            entries[_entry_key(scope, conv_key)] = record
-            if len(entries) > MAX_ENTRIES:
-                ordered = sorted(
-                    entries.items(),
-                    key=lambda kv: float(kv[1].get("saved_at", 0)) if isinstance(kv[1], dict) else 0.0,
-                )
-                for old_k, _ in ordered[: len(entries) - MAX_ENTRIES]:
-                    entries.pop(old_k, None)
-            _write(path, {"version": STORE_VERSION, "entries": entries})
+    with _LOCK, _file_lock(path):
+        data = _read(path)
+        entries = data["entries"]
+        entries[_entry_key(scope, conv_key)] = record
+        if len(entries) > MAX_ENTRIES:
+            ordered = sorted(
+                entries.items(),
+                key=lambda kv: float(kv[1].get("saved_at", 0)) if isinstance(kv[1], dict) else 0.0,
+            )
+            for old_k, _ in ordered[: len(entries) - MAX_ENTRIES]:
+                entries.pop(old_k, None)
+        _write(path, {"version": STORE_VERSION, "entries": entries})
 
 
 def delete_checkpoint(path: Path | None, conv_key: str, *, scope: str) -> None:
     if path is None or not conv_key:
         return
     ekey = _entry_key(scope, conv_key)
-    with _LOCK:
-        with _file_lock(path):
-            data = _read(path)
-            if ekey in data["entries"]:
-                del data["entries"][ekey]
-                _write(path, data)
+    with _LOCK, _file_lock(path):
+        data = _read(path)
+        if ekey in data["entries"]:
+            del data["entries"][ekey]
+            _write(path, data)

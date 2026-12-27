@@ -1,0 +1,18 @@
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "SIM"]
+ignore = [
+    "E501",   # line length handled conservatively
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Vendored upstream modules from rhgo1749/hermes-antigravity-acp (kept close to upstream).
+"hermes-plugin/junie-acp-parked/_hermes_seam.py" = ["UP037", "F821"]
+"hermes-plugin/junie-acp-parked/parked_mcp.py" = ["SIM102"]
+"hermes-plugin/junie-acp-parked/process_teardown.py" = ["SIM211"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
