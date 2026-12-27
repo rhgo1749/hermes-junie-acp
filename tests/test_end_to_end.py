@@ -84,6 +84,10 @@ class TestEndToEnd(unittest.TestCase):
             "HOME": self.td.name,
             "FAKE_JUNIE_STATE_FILE": str(self.state_file),
         }
+        if os.name == "nt":
+            for key in ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
+                if key in os.environ:
+                    self.env[key] = os.environ[key]
 
     def tearDown(self):
         self.td.cleanup()

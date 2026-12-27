@@ -309,8 +309,9 @@ class TestResumeStore(unittest.TestCase):
                 model="m1",
                 effort="low",
             )
-            mode = stat.S_IMODE(os.stat(p).st_mode)
-            self.assertEqual(mode, 0o600)
+            if os.name != "nt":
+                mode = stat.S_IMODE(os.stat(p).st_mode)
+                self.assertEqual(mode, 0o600)
             loaded = resume_store.load_checkpoint(p, "sha256:abc", expected_scope="scope1", ttl_seconds=60.0)
             self.assertIsNotNone(loaded)
             self.assertEqual(loaded["session_id"], "sess-1")
