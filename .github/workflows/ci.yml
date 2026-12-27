@@ -33,6 +33,34 @@ jobs:
       - name: Unit and fake-ACP end-to-end tests
         run: pytest tests -v
 
+  cross-os-test:
+    name: Offline tests (${{ matrix.os }}, Python 3.14)
+    # Run cross-OS offline regressions on main pushes and manual dispatches
+    # to cover macOS/Windows process-teardown, locking, and path branches
+    # without slowing down ordinary PR checks.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install pinned test dependencies
+        run: python -m pip install --disable-pip-version-check pytest==9.2.0 pyyaml==6.0.5 ruff==0.17.8
+      - name: Static check
+        run: ruff check hermes-plugin tests
+      - name: Unit and fake-ACP end-to-end tests
+        run: pytest tests -v
+
   catalog-floor-gate:
     name: Hermes floor validation (v0.21.6)
     # plugin.yaml declares requires_hermes ">=0.21.6". Keep this ref in sync
