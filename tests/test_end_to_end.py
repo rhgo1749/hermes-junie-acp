@@ -250,5 +250,102 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIsNotNone(proc.poll())
 
 
+    def _delivered_prompts(self) -> list[str]:
+        data = json.loads(self.state_file.read_text(encoding="utf-8"))
+        prompts: list[str] = []
+        for sess in data.values():
+            prompts.extend(sess.get("history") or [])
+        return prompts
+
+    def test_provider_switch_replay_short_long_multibyte_and_tool_heavy(self):
+        # 1. Short history first replay after provider switch
+        c_short = self._make_conv(key="conv-switch-short")
+        try:
+            short_msgs = [
+                {"role": "system", "content": "SYS_SHORT_RULE"},
+                {"role": "user", "content": "SHORT_DECISION_MAPLE"},
+                {"role": "assistant", "content": "SHORT_ACK_MAPLE"},
+                {"role": "user", "content": "short follow up"},
+            ]
+            r = c_short.run(short_msgs, TOOLS_A, "v1:12:jetbrains-ai:gpt-6.1-terra", effort="low")
+            self.assertEqual(r["finish_reason"], "stop")
+            delivered = self._delivered_prompts()[-1]
+            self.assertIn("[SYSTEM]\nSYS_SHORT_RULE", delivered)
+            self.assertIn("[USER]\nSHORT_DECISION_MAPLE", delivered)
+            self.assertIn("[ASSISTANT]\nSHORT_ACK_MAPLE", delivered)
+            self.assertIn("[USER]\nshort follow up", delivered)
+            self.assertNotIn("CONTEXT OMITTED", delivered)
+        finally:
+            c_short.close()
+
+        # 2. >200KB ASCII history first replay
+        c_ascii = self._make_conv(key="conv-switch-ascii")
+        try:
+            ascii_msgs = [
+                {"role": "system", "content": "SYS_ASCII_KEEP"},
+                {"role": "user", "content": "OLD_ASCII " * 25_000},
+                {"role": "user", "content": "RECENT_ASCII_DECISION"},
+                {"role": "user", "content": "latest ascii ask"},
+            ]
+            with self.assertLogs(conversation.logger, level="INFO") as logs_ascii:
+                r = c_ascii.run(ascii_msgs, TOOLS_A, "v1:12:jetbrains-ai:gpt-6.1-terra", effort="low")
+            self.assertEqual(r["finish_reason"], "stop")
+            delivered = self._delivered_prompts()[-1]
+            self.assertLessEqual(len(delivered.encode("utf-8")), conversation._MAX_REPLAY_BYTES)
+            self.assertIn("[SYSTEM]\nSYS_ASCII_KEEP", delivered)
+            self.assertIn("[CONTEXT OMITTED:", delivered)
+            self.assertIn("[USER]\nRECENT_ASCII_DECISION", delivered)
+            self.assertIn("[USER]\nlatest ascii ask", delivered)
+            self.assertNotIn("RECENT_ASCII_DECISION", "\n".join(logs_ascii.output))
+        finally:
+            c_ascii.close()
+
+        # 3. Multibyte Korean >200KB UTF-8 history first replay
+        c_ko = self._make_conv(key="conv-switch-ko")
+        try:
+            ko_msgs = [
+                {"role": "system", "content": "SYS_KO_KEEP"},
+                {"role": "user", "content": "가" * 75_000},
+                {"role": "user", "content": "최신 한글 결정 사항"},
+            ]
+            r = c_ko.run(ko_msgs, TOOLS_A, "v1:12:jetbrains-ai:gpt-6.1-terra", effort="low")
+            self.assertEqual(r["finish_reason"], "stop")
+            delivered = self._delivered_prompts()[-1]
+            self.assertLessEqual(len(delivered.encode("utf-8")), conversation._MAX_REPLAY_BYTES)
+            self.assertIn("[SYSTEM]\nSYS_KO_KEEP", delivered)
+            self.assertIn("[CONTEXT OMITTED:", delivered)
+            self.assertIn("[USER]\n최신 한글 결정 사항", delivered)
+        finally:
+            c_ko.close()
+
+        # 4. Tool-heavy >200KB history first replay preserves conversational turns
+        c_tool = self._make_conv(key="conv-switch-tool")
+        try:
+            tool_msgs = [
+                {"role": "system", "content": "SYS_TOOL_KEEP"},
+                {"role": "user", "content": "TOOL_DECISION_SPRUCE"},
+            ]
+            for i in range(8):
+                tool_msgs.append({
+                    "role": "assistant",
+                    "content": f"TOOL_STEP_{i}",
+                    "tool_calls": [{"id": f"tc{i}", "function": {"name": "echo_msg", "arguments": "{}"}}],
+                })
+                tool_msgs.append({"role": "tool", "tool_call_id": f"tc{i}", "content": "T" * 35_000})
+            tool_msgs.append({"role": "user", "content": "latest tool question"})
+            r = c_tool.run(tool_msgs, TOOLS_A, "v1:12:jetbrains-ai:gpt-6.1-terra", effort="low")
+            self.assertEqual(r["finish_reason"], "stop")
+            delivered = self._delivered_prompts()[-1]
+            self.assertLessEqual(len(delivered.encode("utf-8")), conversation._MAX_REPLAY_BYTES)
+            self.assertIn("[SYSTEM]\nSYS_TOOL_KEEP", delivered)
+            self.assertIn("[USER]\nTOOL_DECISION_SPRUCE", delivered)
+            self.assertIn("[USER]\nlatest tool question", delivered)
+            self.assertIn("TOOL_STEP_0", delivered)
+            self.assertIn("TOOL_STEP_7", delivered)
+            self.assertNotIn("CONTEXT OMITTED", delivered)
+        finally:
+            c_tool.close()
+
+
 if __name__ == "__main__":
     unittest.main()

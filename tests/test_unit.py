@@ -291,5 +291,157 @@ class TestSubprocessEnv(unittest.TestCase):
             self.assertEqual(env["JUNIE_DATA"], str(host_home / ".local" / "share" / "junie"))
 
 
+class TestReplayCompaction(unittest.TestCase):
+    def setUp(self):
+        self.conv = importlib.import_module(f"{PKG_NAME}.conversation")
+
+    def test_short_history_preserved_and_logs_metadata_only(self):
+        msgs = [
+            {"role": "system", "content": "SYS_SECRET_TOKEN_111"},
+            {"role": "user", "content": "USER_SECRET_TOKEN_222"},
+            {"role": "assistant", "content": "ASST_SECRET_TOKEN_333"},
+            {"role": "user", "content": "LATEST_SECRET_TOKEN_444"},
+        ]
+        with self.assertLogs(self.conv.logger, level="INFO") as logs:
+            blocks, text = self.conv.render_replay_blocks(msgs)
+        self.assertEqual(blocks[0]["text"], text)
+        self.assertIn("[SYSTEM]\nSYS_SECRET_TOKEN_111", text)
+        self.assertIn("[USER]\nUSER_SECRET_TOKEN_222", text)
+        self.assertIn("[ASSISTANT]\nASST_SECRET_TOKEN_333", text)
+        self.assertIn("[USER]\nLATEST_SECRET_TOKEN_444", text)
+        self.assertNotIn("CONTEXT OMITTED", text)
+        joined = "\n".join(logs.output)
+        self.assertIn("messages=4", joined)
+        self.assertIn("role_bytes=", joined)
+        self.assertIn("compacted=False", joined)
+        self.assertIn("omitted_messages=0", joined)
+        for secret in ("SYS_SECRET_TOKEN_111", "USER_SECRET_TOKEN_222", "ASST_SECRET_TOKEN_333", "LATEST_SECRET_TOKEN_444"):
+            self.assertNotIn(secret, joined)
+
+    def test_long_ascii_and_multibyte_korean_respect_utf8_byte_budget(self):
+        # Single giant ASCII message (>200KB) stays close to budget instead of halving to ~100KB.
+        ascii_msgs = [
+            {"role": "system", "content": "KEEP_SYSTEM_ASCII"},
+            {"role": "user", "content": "A" * 210_000},
+        ]
+        with self.assertLogs(self.conv.logger, level="INFO") as logs_ascii:
+            _, ascii_text = self.conv.render_replay_blocks(ascii_msgs)
+        ascii_bytes = len(ascii_text.encode("utf-8"))
+        self.assertLessEqual(ascii_bytes, self.conv._MAX_REPLAY_BYTES)
+        self.assertGreater(ascii_bytes, 190_000)
+        self.assertIn("[SYSTEM]\nKEEP_SYSTEM_ASCII", ascii_text)
+        self.assertIn("[USER]\n", ascii_text)
+        self.assertIn("compacted=True", "\n".join(logs_ascii.output))
+        self.assertIn("trimmed_protected=1", "\n".join(logs_ascii.output))
+
+        # Korean 70K chars (~210KB UTF-8, <100K chars): previously bypassed _trim_middle completely.
+        ko_70k = [
+            {"role": "system", "content": "KEEP_SYSTEM_KO_70K"},
+            {"role": "user", "content": "가" * 70_000},
+        ]
+        _, ko_70k_text = self.conv.render_replay_blocks(ko_70k)
+        self.assertLessEqual(len(ko_70k_text.encode("utf-8")), self.conv._MAX_REPLAY_BYTES)
+        self.assertIn("[SYSTEM]\nKEEP_SYSTEM_KO_70K", ko_70k_text)
+        self.assertIn("[USER]\n", ko_70k_text)
+
+        # Korean 120K chars (~360KB UTF-8, >100K chars): previously left ~299KB UTF-8.
+        ko_120k = [
+            {"role": "system", "content": "KEEP_SYSTEM_KO_120K"},
+            {"role": "user", "content": "한" * 120_000},
+        ]
+        _, ko_120k_text = self.conv.render_replay_blocks(ko_120k)
+        self.assertLessEqual(len(ko_120k_text.encode("utf-8")), self.conv._MAX_REPLAY_BYTES)
+        self.assertIn("[SYSTEM]\nKEEP_SYSTEM_KO_120K", ko_120k_text)
+        self.assertIn("[USER]\n", ko_120k_text)
+
+    def test_tool_heavy_shrinks_oldest_tool_results_before_dropping_turns(self):
+        msgs = [
+            {"role": "system", "content": "SYS_TOOL_HEAVY"},
+            {"role": "user", "content": "EARLY_DECISION_SPRUCE_304"},
+        ]
+        for i in range(8):
+            msgs.append({
+                "role": "assistant",
+                "content": f"TURN_NOTE_{i}",
+                "tool_calls": [{"id": f"c{i}", "function": {"name": "read_log", "arguments": "{}"}}],
+            })
+            msgs.append({
+                "role": "tool",
+                "tool_call_id": f"c{i}",
+                "content": f"TOOL_{i}_HEAD_" + ("X" * 35_000) + f"_TOOL_{i}_TAIL",
+            })
+        msgs.append({"role": "user", "content": "LATEST_QUESTION_KEEP"})
+
+        with self.assertLogs(self.conv.logger, level="INFO") as logs:
+            _, text = self.conv.render_replay_blocks(msgs)
+
+        self.assertLessEqual(len(text.encode("utf-8")), self.conv._MAX_REPLAY_BYTES)
+        self.assertIn("[SYSTEM]\nSYS_TOOL_HEAVY", text)
+        self.assertIn("[USER]\nEARLY_DECISION_SPRUCE_304", text)
+        self.assertIn("[USER]\nLATEST_QUESTION_KEEP", text)
+        for i in range(8):
+            self.assertIn(f"TURN_NOTE_{i}", text)
+            self.assertIn(f"[TOOL RESULT c{i}]", text)
+        self.assertNotIn("CONTEXT OMITTED", text)
+        # Oldest tool result was shrunk; newest tool result kept its larger size.
+        self.assertIn("...[truncated", text.split("[TOOL RESULT c0]", 1)[1].split("[ASSISTANT]", 1)[0])
+        joined = "\n".join(logs.output)
+        self.assertIn("compacted=True", joined)
+        self.assertIn("omitted_messages=0", joined)
+        self.assertNotIn("EARLY_DECISION_SPRUCE_304", joined)
+
+    def test_multiturn_overflow_omits_on_message_boundaries_with_transparent_marker(self):
+        msgs = [
+            {"role": "system", "content": "SYS_KEEP_BOUNDARY"},
+            {"role": "user", "content": "OLD_FILLER_A " * 10_000},
+            {"role": "assistant", "content": "OLD_REPLY_B " * 18_000},
+            {"role": "user", "content": "RECENT_DECISION_BIRCH_881"},
+            {"role": "assistant", "content": "ACK_BIRCH_881"},
+            {"role": "user", "content": "LATEST_FOLLOWUP_ASK"},
+        ]
+        with self.assertLogs(self.conv.logger, level="INFO") as logs:
+            _, text = self.conv.render_replay_blocks(msgs)
+
+        self.assertLessEqual(len(text.encode("utf-8")), self.conv._MAX_REPLAY_BYTES)
+        self.assertIn("[SYSTEM]\nSYS_KEEP_BOUNDARY", text)
+        self.assertIn("[CONTEXT OMITTED:", text)
+        self.assertIn("messages 2-3", text)
+        self.assertIn("assistant: 1, user: 1", text)
+        self.assertNotIn("OLD_FILLER_A", text)
+        self.assertNotIn("OLD_REPLY_B", text)
+        self.assertIn("[USER]\nRECENT_DECISION_BIRCH_881", text)
+        self.assertIn("[ASSISTANT]\nACK_BIRCH_881", text)
+        self.assertIn("[USER]\nLATEST_FOLLOWUP_ASK", text)
+        joined = "\n".join(logs.output)
+        self.assertIn("omitted_messages=2", joined)
+        self.assertNotIn("RECENT_DECISION_BIRCH_881", joined)
+
+    def test_stage3_preserves_latest_user_over_system_when_system_can_shrink(self):
+        # Even when the latest [USER] message is larger than [SYSTEM], trim [SYSTEM]
+        # first so the latest question stays intact within the UTF-8 byte budget.
+        sys_body = "SYS_HEAD " + ("S" * 100_000) + " SYS_TAIL"
+        user_body = "USER_HEAD " + ("U" * 120_000) + " USER_TAIL"
+        msgs = [
+            {"role": "system", "content": sys_body},
+            {"role": "user", "content": user_body},
+        ]
+        with self.assertLogs(self.conv.logger, level="INFO") as logs:
+            _, text = self.conv.render_replay_blocks(msgs)
+        self.assertLessEqual(len(text.encode("utf-8")), self.conv._MAX_REPLAY_BYTES)
+        self.assertIn(f"[USER]\n{user_body}", text)
+        self.assertIn("SYS_HEAD", text)
+        self.assertIn("SYS_TAIL", text)
+        self.assertIn("...[truncated", text.split("[USER]\n", 1)[0])
+        self.assertIn("trimmed_protected=1", "\n".join(logs.output))
+
+    def test_trim_utf8_middle_respects_multibyte_boundaries_and_small_limits(self):
+        sample = "가나다라마바사아자차카타파하" * 50
+        trimmed = self.conv._trim_utf8_middle(sample, 120)
+        self.assertLessEqual(len(trimmed.encode("utf-8")), 120)
+        self.assertIn("...[truncated", trimmed)
+        tiny = self.conv._trim_utf8_middle(sample, 10)
+        self.assertLessEqual(len(tiny.encode("utf-8")), 10)
+
+
 if __name__ == "__main__":
     unittest.main()

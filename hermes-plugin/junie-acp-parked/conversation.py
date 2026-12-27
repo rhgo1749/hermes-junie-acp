@@ -30,7 +30,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -118,6 +118,13 @@ def _content_text(content: Any) -> str:
     return str(content)
 
 
+_TOOL_SHRINK_BYTE_STAGES: tuple[int, ...] = (8_192, 2_048, 512, 128)
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
 def _trim_middle(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -126,28 +133,245 @@ def _trim_middle(text: str, limit: int) -> str:
     return f"{text[:half]}\n...[truncated {omitted} chars]...\n{text[-half:]}"
 
 
+def _trim_utf8_middle(text: str, max_bytes: int) -> str:
+    """Trim ``text`` on valid UTF-8 character boundaries so its UTF-8 size is ``<= max_bytes``."""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    probe_marker = f"\n...[truncated {len(raw)} bytes]...\n"
+    probe_bytes = len(probe_marker.encode("utf-8"))
+    if probe_bytes >= max_bytes:
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+    budget = max_bytes - probe_bytes
+    for _ in range(4):
+        half = budget // 2
+        tail_budget = budget - half
+        head = raw[:half].decode("utf-8", errors="ignore")
+        tail = raw[len(raw) - tail_budget:].decode("utf-8", errors="ignore") if tail_budget > 0 else ""
+        omitted = max(0, len(raw) - _utf8_len(head) - _utf8_len(tail))
+        out = f"{head}\n...[truncated {omitted} bytes]...\n{tail}"
+        out_bytes = _utf8_len(out)
+        if out_bytes <= max_bytes:
+            return out
+        budget = max(0, budget - (out_bytes - max_bytes))
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+@dataclass
+class _ReplayEntry:
+    """One rendered OpenAI message ready for UTF-8 byte-accurate compaction."""
+
+    index: int  # 1-based index among dict messages
+    role: str
+    header_line: str
+    body: str
+    suffix: str = ""
+    include_role_when_empty: bool = True
+    tool_calls_only: bool = False
+    is_tool: bool = False
+    omitted: bool = False
+    shrunk: bool = False
+
+    def render(self) -> str:
+        if self.omitted:
+            return ""
+        if self.tool_calls_only:
+            base = (
+                f"{self.header_line}\n{self.body}\n{self.suffix}"
+                if self.body
+                else self.suffix
+            )
+            return base
+        if self.header_line:
+            if self.body:
+                base = f"{self.header_line}\n{self.body}"
+            else:
+                base = self.header_line if self.include_role_when_empty else ""
+        else:
+            base = self.body
+        if self.suffix:
+            return f"{base}{self.suffix}" if base else self.suffix.lstrip("\n")
+        return base
+
+
+def _assemble_replay_text(
+    header: str | None,
+    entries: Sequence[_ReplayEntry],
+    *,
+    max_bytes: int,
+) -> str:
+    parts: list[str] = []
+    if header:
+        parts.append(header)
+    idx = 0
+    total = len(entries)
+    while idx < total:
+        entry = entries[idx]
+        if entry.omitted:
+            run_start = idx
+            role_counts: dict[str, int] = {}
+            while idx < total and entries[idx].omitted:
+                role = entries[idx].role
+                role_counts[role] = role_counts.get(role, 0) + 1
+                idx += 1
+            count = idx - run_start
+            first_num = entries[run_start].index
+            last_num = entries[idx - 1].index
+            span = f"message {first_num}" if first_num == last_num else f"messages {first_num}-{last_num}"
+            roles_str = ", ".join(f"{r}: {c}" for r, c in sorted(role_counts.items()))
+            parts.append(
+                f"[CONTEXT OMITTED: {count} earlier message(s) ({span}; {roles_str}) "
+                f"omitted to fit the {max_bytes:,}-byte replay limit.]"
+            )
+        else:
+            rendered = entry.render()
+            if rendered:
+                parts.append(rendered)
+            idx += 1
+    return "\n\n".join(parts)
+
+
+def _compact_replay_entries(
+    header: str | None,
+    entries: list[_ReplayEntry],
+    *,
+    max_bytes: int,
+) -> tuple[str, dict[str, int]]:
+    """Compact entries in place to keep the assembled UTF-8 text ``<= max_bytes``.
+
+    Priority:
+      1. Preserve ``header``, ``[SYSTEM]`` messages, and the latest user turn (plus any trailing entries).
+      2. Shrink older ``[TOOL RESULT]`` bodies progressively before dropping any conversational turn.
+      3. Omit older non-protected messages strictly on message boundaries with an explicit omission marker.
+      4. As a last resort, trim the largest remaining protected message on valid UTF-8 boundaries.
+    """
+    full_text = _assemble_replay_text(header, entries, max_bytes=max_bytes)
+    stats = {"tool_shrunk": 0, "omitted_messages": 0, "trimmed_protected": 0}
+    if _utf8_len(full_text) <= max_bytes:
+        return full_text, stats
+
+    # Stage 1: shrink older tool results progressively before omitting any turn.
+    tool_indices = [i for i, e in enumerate(entries) if e.is_tool and e.body]
+    for cap in _TOOL_SHRINK_BYTE_STAGES:
+        for i in tool_indices:
+            entry = entries[i]
+            if _utf8_len(entry.body) <= cap:
+                continue
+            trimmed = _trim_utf8_middle(entry.body, cap)
+            if trimmed != entry.body:
+                entry.body = trimmed
+                entry.shrunk = True
+            full_text = _assemble_replay_text(header, entries, max_bytes=max_bytes)
+            if _utf8_len(full_text) <= max_bytes:
+                stats["tool_shrunk"] = sum(1 for e in entries if e.is_tool and e.shrunk)
+                return full_text, stats
+    stats["tool_shrunk"] = sum(1 for e in entries if e.is_tool and e.shrunk)
+
+    # Stage 2: omit older non-protected messages strictly on message boundaries.
+    last_user_idx = max((i for i, e in enumerate(entries) if e.role == "user"), default=-1)
+    protected: set[int] = {i for i, e in enumerate(entries) if e.role == "system"}
+    if last_user_idx >= 0:
+        for i in range(last_user_idx, len(entries)):
+            protected.add(i)
+    elif entries:
+        protected.add(len(entries) - 1)
+
+    for i, entry in enumerate(entries):
+        if i in protected:
+            continue
+        entry.omitted = True
+        stats["omitted_messages"] += 1
+        full_text = _assemble_replay_text(header, entries, max_bytes=max_bytes)
+        if _utf8_len(full_text) <= max_bytes:
+            return full_text, stats
+
+    # Stage 3: trim remaining active messages on valid UTF-8 boundaries.
+    # Preserve the latest [USER] message intact over other protected entries
+    # (such as [SYSTEM]) whenever those entries can absorb the overage.
+    trimmed_indices: set[int] = set()
+    for _ in range(max(4, len(entries) * 2)):
+        overage = _utf8_len(full_text) - max_bytes
+        if overage <= 0:
+            break
+        candidates: list[tuple[int, str, int]] = []
+        other_bytes = 0
+        for i, entry in enumerate(entries):
+            if entry.omitted:
+                continue
+            b_size = _utf8_len(entry.body)
+            s_size = _utf8_len(entry.suffix)
+            if b_size > 0:
+                candidates.append((i, "body", b_size))
+                if i != last_user_idx:
+                    other_bytes += b_size
+            if s_size > 0:
+                candidates.append((i, "suffix", s_size))
+                if i != last_user_idx:
+                    other_bytes += s_size
+        if not candidates:
+            break
+        prefer_other = last_user_idx >= 0 and other_bytes >= overage
+        pool = [c for c in candidates if c[0] != last_user_idx] if prefer_other else candidates
+        best_idx, best_field, best_size = max(pool, key=lambda c: c[2])
+        target_entry = entries[best_idx]
+        target_budget = max(0, best_size - overage)
+        current_val = getattr(target_entry, best_field)
+        trimmed = _trim_utf8_middle(current_val, target_budget)
+        if _utf8_len(trimmed) >= best_size:
+            target_budget = max(0, target_budget - 64)
+            trimmed = _trim_utf8_middle(current_val, target_budget)
+        if trimmed == current_val:
+            break
+        setattr(target_entry, best_field, trimmed)
+        target_entry.shrunk = True
+        trimmed_indices.add(best_idx)
+        full_text = _assemble_replay_text(header, entries, max_bytes=max_bytes)
+
+    stats["trimmed_protected"] = len(trimmed_indices)
+    if _utf8_len(full_text) > max_bytes:
+        full_text = _trim_utf8_middle(full_text, max_bytes)
+    return full_text, stats
+
+
 def _messages_to_blocks(
     messages: Sequence[dict[str, Any]],
     *,
     header: str | None = None,
     include_roles: bool = True,
+    max_bytes: int = _MAX_REPLAY_BYTES,
+    log_diagnostics: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     """Render OpenAI messages into ACP content blocks (preserving inline images)."""
-    text_parts: list[str] = []
+    entries: list[_ReplayEntry] = []
     image_blocks: list[dict[str, Any]] = []
-    if header:
-        text_parts.append(header)
+    role_bytes: dict[str, int] = {}
+    msg_index = 0
     for msg in messages:
         if not isinstance(msg, dict):
             continue
+        msg_index += 1
         role = str(msg.get("role") or "user").strip().lower()
         content = msg.get("content")
         body = _content_text(content).strip()
+        audio_note = (
+            "\n\n[Note: audio input is not supported by Junie ACP and was omitted.]"
+            if audios(content)
+            else ""
+        )
         if role == "tool":
             body = _trim_middle(body, _MAX_TOOL_RESULT_CHARS)
             call_id = str(msg.get("tool_call_id") or "")
             label = f"[TOOL RESULT {call_id}]" if call_id else "[TOOL RESULT]"
-            text_parts.append(f"{label}\n{body}" if body else label)
+            entry = _ReplayEntry(
+                index=msg_index,
+                role=role,
+                header_line=label,
+                body=body,
+                suffix=audio_note,
+                is_tool=True,
+            )
         elif role == "assistant" and msg.get("tool_calls"):
             calls_desc: list[str] = []
             for tc in msg.get("tool_calls") or []:
@@ -155,40 +379,90 @@ def _messages_to_blocks(
                     continue
                 fn = tc.get("function") or {}
                 calls_desc.append(f"{fn.get('name', '?')}({fn.get('arguments', '{}')})")
-            line = "[ASSISTANT TOOL CALLS] " + "; ".join(calls_desc)
-            if body:
-                line = f"[ASSISTANT]\n{body}\n{line}"
-            text_parts.append(line)
+            tc_line = "[ASSISTANT TOOL CALLS] " + "; ".join(calls_desc)
+            entry = _ReplayEntry(
+                index=msg_index,
+                role=role,
+                header_line="[ASSISTANT]",
+                body=body,
+                suffix=tc_line + audio_note,
+                tool_calls_only=True,
+            )
         else:
-            if include_roles:
-                tag = role.upper()
-                text_parts.append(f"[{tag}]\n{body}" if body else f"[{tag}]")
-            elif body:
-                text_parts.append(body)
-        if audios(content):
-            text_parts.append("[Note: audio input is not supported by Junie ACP and was omitted.]")
+            tag = role.upper()
+            entry = _ReplayEntry(
+                index=msg_index,
+                role=role,
+                header_line=f"[{tag}]" if include_roles else "",
+                body=body,
+                suffix=audio_note,
+                include_role_when_empty=include_roles,
+            )
+        entries.append(entry)
+        role_bytes[role] = role_bytes.get(role, 0) + _utf8_len(entry.render())
         for mime, b64 in images(content):
             image_blocks.append({"type": "image", "mimeType": mime, "data": b64})
-    full_text = "\n\n".join(part for part in text_parts if part)
-    if len(full_text.encode("utf-8")) > _MAX_REPLAY_BYTES:
-        full_text = _trim_middle(full_text, _MAX_REPLAY_BYTES // 2)
+
+    raw_bytes = _utf8_len(_assemble_replay_text(header, entries, max_bytes=max_bytes))
+    full_text, stats = _compact_replay_entries(header, entries, max_bytes=max_bytes)
+    final_bytes = _utf8_len(full_text)
+    compacted = (
+        stats["tool_shrunk"] > 0
+        or stats["omitted_messages"] > 0
+        or stats["trimmed_protected"] > 0
+        or final_bytes != raw_bytes
+    )
+    if log_diagnostics or compacted:
+        role_summary = ",".join(f"{r}={b}" for r, b in sorted(role_bytes.items())) or "none"
+        logger.info(
+            "junie-acp-parked replay: messages=%d role_bytes=%s raw_bytes=%d final_bytes=%d "
+            "max_bytes=%d compacted=%s tool_shrunk=%d omitted_messages=%d trimmed_protected=%d",
+            len(entries),
+            role_summary,
+            raw_bytes,
+            final_bytes,
+            max_bytes,
+            compacted,
+            stats["tool_shrunk"],
+            stats["omitted_messages"],
+            stats["trimmed_protected"],
+        )
     blocks: list[dict[str, Any]] = [{"type": "text", "text": full_text}]
     blocks.extend(image_blocks)
     return blocks, full_text
 
 
-def render_replay_blocks(messages: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+def render_replay_blocks(
+    messages: Sequence[dict[str, Any]],
+    *,
+    max_bytes: int = _MAX_REPLAY_BYTES,
+) -> tuple[list[dict[str, Any]], str]:
     header = (
         "You are serving as the model backend for Hermes Agent.\n"
         "Respond directly to the user's latest message using the attached MCP tools when tools are needed. "
         "Do not run shell or filesystem tools outside the attached MCP tools.\n"
         "Conversation transcript follows:"
     )
-    return _messages_to_blocks(messages, header=header, include_roles=True)
+    return _messages_to_blocks(
+        messages,
+        header=header,
+        include_roles=True,
+        max_bytes=max_bytes,
+        log_diagnostics=True,
+    )
 
 
-def render_delta_blocks(delta: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
-    return _messages_to_blocks(delta, header=None, include_roles=len(delta) > 1 or any(m.get("role") != "user" for m in delta if isinstance(m, dict)))
+def render_delta_blocks(
+    delta: Sequence[dict[str, Any]],
+    *,
+    max_bytes: int = _MAX_REPLAY_BYTES,
+) -> tuple[list[dict[str, Any]], str]:
+    return _messages_to_blocks(
+        delta,
+        header=None,
+        include_roles=len(delta) > 1 or any(m.get("role") != "user" for m in delta if isinstance(m, dict)),
+        max_bytes=max_bytes,
+    )
 
 
 def _tool_answer(content: Any, steer_note: str = "") -> tuple[str, list[tuple[str, str]]]:
